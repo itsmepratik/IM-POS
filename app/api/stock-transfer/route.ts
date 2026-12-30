@@ -10,7 +10,7 @@ import {
   categories,
   shops,
 } from "@/lib/db/schema";
-import { eq, and, asc, gt, inArray } from "drizzle-orm";
+import { eq, and, asc, inArray } from "drizzle-orm";
 import { generateReferenceNumber } from "@/lib/utils/reference-numbers";
 
 // Input validation schema
@@ -356,137 +356,56 @@ export async function POST(req: NextRequest) {
           : null;
         const isLubricant = categoryName === "Lubricants";
 
-        // Handle lubricants differently
-        if (isLubricant) {
-          // For lubricants, deduct from closed bottles stock
-          if ((inventoryRecord.closedBottlesStock ?? 0) < item.quantity) {
-            throw new Error(
-              `Insufficient closed bottles stock for product ${item.name}. Available: ${inventoryRecord.closedBottlesStock ?? 0}, Required: ${item.quantity}`,
-            );
-          }
+        // Take from the oldest batches first, across as many as needed. The
+        // database recomputes the inventory row from the batches.
+        const sourceBatches = await tx
+          .select({ id: batches.id, stockRemaining: batches.stockRemaining })
+          .from(batches)
+          .where(eq(batches.inventoryId, inventoryRecord.id))
+          .orderBy(asc(batches.purchaseDate), asc(batches.id))
+          .for("update");
 
+        const available =
+          sourceBatches.length > 0
+            ? sourceBatches.reduce((sum, b) => sum + b.stockRemaining, 0)
+            : ((isLubricant
+                ? inventoryRecord.closedBottlesStock
+                : inventoryRecord.standardStock) ?? 0);
+        if (available < item.quantity) {
+          throw new Error(
+            `Insufficient ${isLubricant ? "closed bottles " : ""}stock for product ${item.name}. Available: ${available}, Required: ${item.quantity}`,
+          );
+        }
+
+        if (sourceBatches.length === 0) {
+          // Stock that was never put in a batch
           await tx
             .update(inventory)
             .set({
-              closedBottlesStock:
-                (inventoryRecord.closedBottlesStock ?? 0) - item.quantity,
+              standardStock: Math.max(
+                0,
+                (inventoryRecord.standardStock ?? 0) - item.quantity,
+              ),
+              ...(isLubricant && {
+                closedBottlesStock: available - item.quantity,
+              }),
             })
             .where(eq(inventory.id, inventoryRecord.id));
-        } else {
-          // For regular products, use FIFO batch logic
-          // Find the active batch (FIFO - oldest first)
-          let activeBatch = await tx
-            .select()
-            .from(batches)
-            .where(
-              and(
-                eq(batches.inventoryId, inventoryRecord.id),
-                eq(batches.isActiveBatch, true),
-              ),
-            )
-            .orderBy(asc(batches.purchaseDate))
-            .limit(1)
-            .then((result) => result[0]);
+          continue;
+        }
 
-          if (!activeBatch) {
-            // Try to find any batch with remaining stock
-            const anyBatch = await tx
-              .select()
-              .from(batches)
-              .where(
-                and(
-                  eq(batches.inventoryId, inventoryRecord.id),
-                  gt(batches.stockRemaining, 0),
-                ),
-              )
-              .orderBy(asc(batches.purchaseDate))
-              .limit(1)
-              .then((result) => result[0]);
-
-            if (anyBatch) {
-              // Activate this batch
-              await tx
-                .update(batches)
-                .set({ isActiveBatch: true })
-                .where(eq(batches.id, anyBatch.id));
-              activeBatch = { ...anyBatch, isActiveBatch: true };
-            } else {
-              // No batches exist - check if we have standard stock
-              const currentStock = inventoryRecord.standardStock ?? 0;
-              if (currentStock < item.quantity) {
-                throw new Error(
-                  `Insufficient stock for product ${item.name}. Available: ${currentStock}, Required: ${item.quantity}`,
-                );
-              }
-              // Update standard stock directly
-              await tx
-                .update(inventory)
-                .set({
-                  standardStock: currentStock - item.quantity,
-                })
-                .where(eq(inventory.id, inventoryRecord.id));
-              continue; // Skip batch processing
-            }
-          }
-
-          // Check if we have enough stock in the active batch
-          if (activeBatch.stockRemaining < item.quantity) {
-            throw new Error(
-              `Insufficient stock in active batch for product ${item.name}. Available: ${activeBatch.stockRemaining}, Required: ${item.quantity}`,
-            );
-          }
-
-          // Decrement stock from active batch
+        let remaining = item.quantity;
+        let activeAssigned = false;
+        for (const batch of sourceBatches) {
+          const taken = Math.min(remaining, batch.stockRemaining);
+          remaining -= taken;
+          const stockRemaining = batch.stockRemaining - taken;
+          const isActiveBatch = !activeAssigned && stockRemaining > 0;
+          if (isActiveBatch) activeAssigned = true;
           await tx
             .update(batches)
-            .set({
-              stockRemaining: activeBatch.stockRemaining - item.quantity,
-            })
-            .where(eq(batches.id, activeBatch.id));
-
-          // FIFO Rule: If depleting the active batch, deactivate it and activate next oldest
-          if (activeBatch.stockRemaining - item.quantity === 0) {
-            await tx
-              .update(batches)
-              .set({ isActiveBatch: false })
-              .where(eq(batches.id, activeBatch.id));
-
-            // Find and activate the next oldest batch with stock
-            const [nextBatch] = await tx
-              .select()
-              .from(batches)
-              .where(
-                and(
-                  eq(batches.inventoryId, inventoryRecord.id),
-                  eq(batches.isActiveBatch, false),
-                  gt(batches.stockRemaining, 0),
-                ),
-              )
-              .orderBy(asc(batches.purchaseDate))
-              .limit(1);
-
-            if (nextBatch) {
-              await tx
-                .update(batches)
-                .set({ isActiveBatch: true })
-                .where(eq(batches.id, nextBatch.id));
-            }
-          }
-
-          // Update inventory standard stock
-          const currentStock = inventoryRecord.standardStock ?? 0;
-          if (currentStock < item.quantity) {
-            throw new Error(
-              `Insufficient standard stock for product ${item.name}. Available: ${currentStock}, Required: ${item.quantity}`,
-            );
-          }
-
-          await tx
-            .update(inventory)
-            .set({
-              standardStock: currentStock - item.quantity,
-            })
-            .where(eq(inventory.id, inventoryRecord.id));
+            .set({ stockRemaining, isActiveBatch })
+            .where(eq(batches.id, batch.id));
         }
       }
 

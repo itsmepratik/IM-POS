@@ -2,7 +2,7 @@
 
 import { db } from "@/lib/db/client";
 import { inventory, batches, products, categories } from "@/lib/db/schema";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, gt } from "drizzle-orm";
 import { revalidatePath, revalidateTag } from "next/cache";
 import { CACHE_TAGS } from "@/lib/db/cache-tags";
 
@@ -19,6 +19,7 @@ export async function submitPurchaseOrder(
           .select({
             id: products.id,
             categoryId: products.categoryId,
+            costPrice: products.costPrice,
             categoryName: categories.name,
           })
           .from(products)
@@ -76,6 +77,8 @@ export async function submitPurchaseOrder(
             .where(eq(inventory.id, inv.id));
         }
 
+        const isNewInventory = !invRecords[0];
+
         // 3. Increment batch number
         const lastBatchRecords = await tx
           .select({ batchNumber: batches.batchNumber })
@@ -84,10 +87,37 @@ export async function submitPurchaseOrder(
           .orderBy(desc(batches.batchNumber))
           .limit(1);
 
-        const nextBatchNumber =
+        let nextBatchNumber =
           lastBatchRecords.length > 0
             ? (lastBatchRecords[0].batchNumber || 0) + 1
             : 1;
+
+        // Inserting a batch makes the database recompute stock from batches
+        // alone. Stock held from before batches existed needs its own batch,
+        // or it would vanish on the first delivery.
+        const unbatchedStock = isNewInventory
+          ? 0
+          : (isLubricant ? inv.closedBottlesStock : inv.standardStock) || 0;
+        if (lastBatchRecords.length === 0 && unbatchedStock > 0) {
+          await tx.insert(batches).values({
+            inventoryId: inv.id,
+            costPrice: productRow.costPrice ?? item.costPrice.toString(),
+            quantityReceived: unbatchedStock,
+            stockRemaining: unbatchedStock,
+            // Just before the delivery, so it sells first
+            purchaseDate: new Date(Date.now() - 1000),
+            isActiveBatch: true,
+            batchNumber: nextBatchNumber++,
+          });
+        }
+
+        const [olderStock] = await tx
+          .select({ id: batches.id })
+          .from(batches)
+          .where(
+            and(eq(batches.inventoryId, inv.id), gt(batches.stockRemaining, 0)),
+          )
+          .limit(1);
 
         // 4. Create batch record
         await tx.insert(batches).values({
@@ -96,7 +126,8 @@ export async function submitPurchaseOrder(
           quantityReceived: item.quantity,
           stockRemaining: item.quantity,
           supplier: supplier,
-          isActiveBatch: true,
+          // The oldest batch with stock is the active one
+          isActiveBatch: !olderStock,
           batchNumber: nextBatchNumber,
         });
       }

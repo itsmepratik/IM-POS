@@ -6,7 +6,10 @@ import {
   useRef,
 } from "react";
 import { Item } from "@/lib/services/inventoryService";
-import { getInventoryServerAction } from "@/lib/actions/inventory";
+import {
+  getInventoryForExportAction,
+  getInventoryServerAction,
+} from "@/lib/actions/inventory";
 import { useToast } from "@/components/ui/use-toast";
 
 interface UseServerInventoryProps {
@@ -291,7 +294,7 @@ export function useServerInventory({
   // Track whether filters changed so we reset page to 1 before fetching
   const filtersChangedRef = useRef(false);
 
-  const nonPriceFiltersKey = [
+  const filtersKey = [
     search,
     categoryId,
     brandId,
@@ -303,12 +306,14 @@ export function useServerInventory({
     batteryState,
     sortBy,
     sortOrder,
+    debouncedMinPrice,
+    debouncedMaxPrice,
   ].join("|");
 
   useEffect(() => {
     filtersChangedRef.current = true;
     setPage(1);
-  }, [nonPriceFiltersKey]);
+  }, [filtersKey]);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -347,6 +352,10 @@ export function useServerInventory({
         if (thisRequestId !== requestIdRef.current) return;
         setItems(data);
         setTotalCount(count);
+        // The page can vanish after a delete; step back to the last real one
+        if (data.length === 0 && count > 0 && currentPage > 1) {
+          setPage(Math.ceil(count / limit));
+        }
       } catch (err) {
         if (thisRequestId !== requestIdRef.current) return;
         setError(err);
@@ -397,6 +406,49 @@ export function useServerInventory({
       loadData(silent);
     },
     [loadData],
+  );
+
+  // Every item matching the current filters, across all pages
+  const fetchAllItems = useCallback(
+    ({ ignoreFilters = false }: { ignoreFilters?: boolean } = {}) =>
+      getInventoryForExportAction(
+        locationId,
+        ignoreFilters
+          ? {}
+          : {
+              search,
+              categoryId,
+              brandId,
+              filters: {
+                minPrice,
+                maxPrice,
+                stockStatus,
+                showLowStockOnly,
+                showOutOfStockOnly,
+                showInStock,
+                showBatteries,
+                batteryState,
+                sortBy,
+                sortOrder,
+              },
+            },
+      ),
+    [
+      locationId,
+      search,
+      categoryId,
+      brandId,
+      minPrice,
+      maxPrice,
+      stockStatus,
+      showLowStockOnly,
+      showOutOfStockOnly,
+      showInStock,
+      showBatteries,
+      batteryState,
+      sortBy,
+      sortOrder,
+    ],
   );
 
   const updateLocalItem = useCallback((updatedItem: Item) => {
@@ -493,6 +545,7 @@ export function useServerInventory({
     setSortOrder,
 
      refresh,
+     fetchAllItems,
      updateLocalItem,
      updateLocalItems,
      deleteLocalItems,

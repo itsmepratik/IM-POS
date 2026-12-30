@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { getDatabase } from "@/lib/db/client";
-import { transactions, shops, products, inventory, batches } from "@/lib/db/schema";
+import { transactions, shops, products, inventory, batches, openBottleDetails } from "@/lib/db/schema";
 import { eq, and, desc, inArray } from "drizzle-orm";
 import { requireUser, authErrorResponse } from "@/lib/auth/require-user";
+import { planVoidRestock, pourBack } from "@/lib/utils/void-restock";
 
 export async function GET(req: NextRequest) {
   try {
@@ -179,6 +180,10 @@ export async function POST(req: NextRequest) {
         sellingPrice: number;
         volumeDescription?: string;
         batchId?: string;
+        source?: string;
+        batchUnits?: number;
+        soldVolume?: number;
+        bottleSize?: number;
       }>) || [];
 
       // Labor / service lines carry non-UUID ids (e.g. "9999") and have no
@@ -206,7 +211,11 @@ export async function POST(req: NextRequest) {
           if (!knownProductIds.has(item.productId)) continue; // product deleted since sale
 
           const [inventoryRecord] = await tx
-            .select({ id: inventory.id, standardStock: inventory.standardStock })
+            .select({
+              id: inventory.id,
+              standardStock: inventory.standardStock,
+              closedBottlesStock: inventory.closedBottlesStock,
+            })
             .from(inventory)
             .where(
               and(
@@ -219,6 +228,51 @@ export async function POST(req: NextRequest) {
           if (!inventoryRecord) {
             throw new Error(`Inventory not found for product ${item.productId}`);
           }
+
+          const { sealedUnits, openVolume, bottleSize } = planVoidRestock(item);
+
+          if (openVolume > 0) {
+            // Oil that was poured goes back into open bottles
+            const openBottles = await tx
+              .select({
+                id: openBottleDetails.id,
+                initialVolume: openBottleDetails.initialVolume,
+                currentVolume: openBottleDetails.currentVolume,
+              })
+              .from(openBottleDetails)
+              .where(
+                and(
+                  eq(openBottleDetails.inventoryId, inventoryRecord.id),
+                  eq(openBottleDetails.isEmpty, false),
+                ),
+              );
+            const { refills, newBottles } = pourBack(
+              openVolume,
+              bottleSize,
+              openBottles.map((bottle) => ({
+                id: bottle.id,
+                initial: Number(bottle.initialVolume),
+                current: Number(bottle.currentVolume),
+              })),
+            );
+            for (const refill of refills) {
+              await tx
+                .update(openBottleDetails)
+                .set({ currentVolume: String(refill.volume) })
+                .where(eq(openBottleDetails.id, refill.id));
+            }
+            if (newBottles.length > 0) {
+              await tx.insert(openBottleDetails).values(
+                newBottles.map((volume) => ({
+                  inventoryId: inventoryRecord.id,
+                  initialVolume: String(bottleSize),
+                  currentVolume: String(volume),
+                  isEmpty: false,
+                })),
+              );
+            }
+          }
+          if (sealedUnits <= 0) continue;
 
           // Prefer the batch recorded on the sale line, else the newest batch.
           const recordedBatchId =
@@ -240,7 +294,7 @@ export async function POST(req: NextRequest) {
             await tx
               .update(batches)
               .set({
-                stockRemaining: targetBatch.stockRemaining + Math.round(item.quantity),
+                stockRemaining: targetBatch.stockRemaining + sealedUnits,
                 isActiveBatch: true,
               })
               .where(eq(batches.id, targetBatch.id));
@@ -249,7 +303,12 @@ export async function POST(req: NextRequest) {
             await tx
               .update(inventory)
               .set({
-                standardStock: (inventoryRecord.standardStock ?? 0) + Math.round(item.quantity),
+                standardStock: (inventoryRecord.standardStock ?? 0) + sealedUnits,
+                // Only lubricants sold by volume carry a bottle size
+                ...(bottleSize > 0 && {
+                  closedBottlesStock:
+                    (inventoryRecord.closedBottlesStock ?? 0) + sealedUnits,
+                }),
               })
               .where(eq(inventory.id, inventoryRecord.id));
           }

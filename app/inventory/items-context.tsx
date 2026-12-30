@@ -29,7 +29,6 @@ import {
   addBatch as addBatchService,
   updateBatch as updateBatchService,
   deleteBatch as deleteBatchService,
-  createInitialBatchForInventory,
 } from "../../lib/services/inventoryService";
 import {
   fetchTypes,
@@ -41,6 +40,7 @@ import {
   deleteItemAction as deleteItemService,
 } from "@/lib/actions/mutations";
 import { useBranch } from "@/lib/contexts/BranchContext";
+import { getAverageBatchCost } from "@/lib/utils/batch-utils";
 import { toast } from "@/components/ui/use-toast";
 import { createClient } from "@/supabase/client";
 import { RealtimeChannel } from "@supabase/supabase-js";
@@ -64,7 +64,8 @@ interface ItemsContextType {
     updatedItem: Omit<Item, "id">
   ) => Promise<Item | null>;
   deleteItem: (id: string) => Promise<boolean>;
-  duplicateItem: (id: string) => Promise<Item | null>;
+  /** Pass `source` when the item was not loaded by this provider. */
+  duplicateItem: (id: string, source?: Item) => Promise<Item | null>;
   addCategory: (category: string) => Promise<string | null>;
   updateCategory: (
     oldCategory: string,
@@ -94,7 +95,7 @@ interface ItemsContextType {
       | "supplier_id"
       | "expiration_date"
     >
-  ) => Promise<boolean>;
+  ) => Promise<Batch | null>;
   updateBatch: (
     itemId: string,
     batchId: string,
@@ -132,7 +133,7 @@ const ItemsContext = createContext<ItemsContextType>({
   addSupplier: async () => null,
   updateSupplier: async () => false,
   deleteSupplier: async () => false,
-  addBatch: async () => false,
+  addBatch: async () => null,
   updateBatch: async () => false,
   deleteBatch: async () => false,
   calculateAverageCost: () => 0,
@@ -278,6 +279,8 @@ export const ItemsProvider = ({
 
   // Set up real-time subscription for inventory updates
   useEffect(() => {
+    if (skipFetchingItems) return; // No items here to keep up to date
+
     // Clean up previous subscription if it exists
     if (subscriptionRef.current) {
       const supabase = createClient();
@@ -365,7 +368,7 @@ export const ItemsProvider = ({
         subscriptionRef.current = null;
       }
     };
-  }, [inventoryLocationId, currentBranch?.id]);
+  }, [inventoryLocationId, currentBranch?.id, overrideLocationId, skipFetchingItems]);
 
   const addItem = async (item: Omit<Item, "id">): Promise<Item | null> => {
     // Generate an optimistic ID
@@ -418,41 +421,6 @@ export const ItemsProvider = ({
       }, locationIdForInventory);
       
       if (newItem) {
-        // Handle batches explicitly
-        if (item.batches && item.batches.length > 0) {
-          for (const batch of item.batches) {
-            try {
-              const batchAny = batch as any;
-              await addBatchService({
-                item_id: newItem.id,
-                purchase_date: batch.purchase_date || batchAny.purchaseDate || new Date().toISOString(),
-                cost_price: batch.cost_price || batchAny.costPrice || 0,
-                initial_quantity: batch.initial_quantity || batchAny.displayQuantity || batchAny.quantity || 0,
-                current_quantity: batch.current_quantity || batchAny.displayQuantity || batchAny.quantity || 0,
-                supplier_id: batch.supplier_id || null,
-                expiration_date: batch.expiration_date || batchAny.expirationDate || null,
-              }, locationIdForInventory);
-            } catch (err) {
-              console.error("Failed to add batch for new item:", err);
-            }
-          }
-        } else {
-          const initialStock = newItem.stock || 0;
-          const costPrice = newItem.costPrice || 0;
-          if (initialStock > 0) {
-            try {
-              await createInitialBatchForInventory(
-                newItem.id,
-                costPrice,
-                initialStock,
-                undefined
-              );
-            } catch (batchError) {
-              console.error("Error creating initial batch:", batchError);
-            }
-          }
-        }
-        
         // Replace temp item with the real one
         setItems((prev) => prev.map((i) => (i.id === tempId ? newItem : i)));
         toast({
@@ -462,7 +430,7 @@ export const ItemsProvider = ({
         return newItem;
       }
       
-      // Rollback if newItem is null
+      // Rollback if newItem is null (the item modal reports the failure)
       setItems((prev) => prev.filter((i) => i.id !== tempId));
       return null;
     } catch (error) {
@@ -597,9 +565,26 @@ export const ItemsProvider = ({
     }
   };
 
-  const duplicateItem = async (id: string): Promise<Item | null> => {
-    const originalItem = items.find((item) => item.id === id);
-    if (!originalItem) return null;
+  const duplicateItem = async (
+    id: string,
+    source?: Item,
+  ): Promise<Item | null> => {
+    const foundItem = source ?? items.find((item) => item.id === id);
+    if (!foundItem) {
+      toast({
+        title: "Duplication failed",
+        description: "The item could not be found. Please refresh and try again.",
+        variant: "destructive",
+      });
+      return null;
+    }
+    // Copy the product, not its stock: the copy has no physical units yet.
+    const originalItem: Item = {
+      ...foundItem,
+      stock: 0,
+      batches: [],
+      bottleStates: { open: 0, closed: 0 },
+    };
 
     const tempId = `temp-dup-${Date.now()}`;
     const optimisticDuplicate: Item = {
@@ -654,7 +639,7 @@ export const ItemsProvider = ({
         setItems((prev) => prev.map((i) => (i.id === tempId ? duplicatedItem : i)));
         toast({
           title: "Item duplicated",
-          description: `${duplicatedItem.name} has been duplicated.`,
+          description: `${duplicatedItem.name} was created with no stock.`,
         });
         return duplicatedItem;
       } else {
@@ -1009,7 +994,7 @@ export const ItemsProvider = ({
       | "supplier_id"
       | "expiration_date"
     >
-  ): Promise<boolean> => {
+  ): Promise<Batch | null> => {
     try {
       // FIX: Resolve locationId for batch creation
       let locationIdForInventory = overrideLocationId || inventoryLocationId;
@@ -1031,9 +1016,14 @@ export const ItemsProvider = ({
           description: "Batch has been added successfully.",
         });
 
-        return true;
+        return newBatch;
       }
-      return false;
+      toast({
+        title: "Error adding batch",
+        description: "The batch could not be saved. Please try again.",
+        variant: "destructive",
+      });
+      return null;
     } catch (error) {
       console.error("Error adding batch:", error);
       const errorMessage =
@@ -1043,7 +1033,7 @@ export const ItemsProvider = ({
         description: errorMessage,
         variant: "destructive",
       });
-      return false;
+      return null;
     }
   };
 
@@ -1065,6 +1055,11 @@ export const ItemsProvider = ({
 
         return true;
       }
+      toast({
+        title: "Error updating batch",
+        description: "The batch could not be saved. Please try again.",
+        variant: "destructive",
+      });
       return false;
     } catch (error) {
       console.error("Error updating batch:", error);
@@ -1094,6 +1089,11 @@ export const ItemsProvider = ({
 
         return true;
       }
+      toast({
+        title: "Error deleting batch",
+        description: "The batch could not be deleted. Please try again.",
+        variant: "destructive",
+      });
       return false;
     } catch (error) {
       console.error("Error deleting batch:", error);
@@ -1106,22 +1106,8 @@ export const ItemsProvider = ({
     }
   };
 
-  const calculateAverageCost = (itemId: string): number => {
-    const item = items.find((item) => item.id === itemId);
-    if (!item || !item.batches || item.batches.length === 0) return 0;
-
-    let totalCost = 0;
-    let totalQuantity = 0;
-
-    for (const batch of item.batches) {
-      if (batch.cost_price != null && batch.current_quantity != null) {
-        totalCost += batch.cost_price * batch.current_quantity;
-        totalQuantity += batch.current_quantity;
-      }
-    }
-
-    return totalQuantity > 0 ? totalCost / totalQuantity : 0;
-  };
+  const calculateAverageCost = (itemId: string): number =>
+    getAverageBatchCost(items.find((item) => item.id === itemId)?.batches);
 
   // Get types for a specific category
   const getTypesForCategory = (categoryId: string): Type[] => {

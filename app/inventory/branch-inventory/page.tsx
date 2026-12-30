@@ -77,14 +77,10 @@ import {
 } from "@/components/ui/inventory-bottle-icons";
 import { OpenBottleIcon, ClosedBottleIcon } from "@/components/ui/bottle-icons";
 import BrandModal from "../brand-modal";
-import { useBranchInventory } from "./hooks/useBranchInventory";
 import { useServerInventory } from "../hooks/useServerInventory";
-import {
-  BRANCH_SHOPS,
-  getAllBranchShops,
-  DEFAULT_BRANCH,
-  type BranchShop,
-} from "./branchConfig";
+import { fetchBranchShops, type BranchShop } from "./branchConfig";
+import { Pagination } from "@/components/ui/pagination";
+import { getUnitCost } from "@/lib/utils/batch-utils";
 import ExportButton from "../export-button";
 import { BatteryStateSwitch } from "../components/battery-state-switch";
 import { TradeInsModal } from "../components/trade-ins-modal";
@@ -295,83 +291,49 @@ const MobileItemCard = memo(
 MobileItemCard.displayName = "MobileItemCard";
 
 function MobileView({
-  items,
-  isLoading,
-  selectedBranch,
+  inventory,
+  branches,
+  selectedLocationId,
   handleDeleteItem,
+  handleDuplicateItem,
   onBranchChange,
   onItemUpdated,
 }: {
-  items: Item[];
-  isLoading: boolean;
-  selectedBranch: BranchShop;
+  inventory: ReturnType<typeof useServerInventory>;
+  branches: BranchShop[];
+  selectedLocationId: string;
   handleDeleteItem: (id: string) => Promise<void>;
+  handleDuplicateItem: (id: string) => Promise<void>;
   onBranchChange: (locationId: string) => void;
   onItemUpdated: () => void;
 }) {
-  const { addItem } = useItems(); // Access addItem from context
+  const {
+    items,
+    loading: isLoading,
+    search: searchQuery,
+    handleSearchChange: setSearchQuery,
+    categoryId: selectedCategory,
+    setCategoryId: setSelectedCategory,
+    brandId: brandFilter,
+    setBrandId: setBrandFilter,
+    showLowStockOnly,
+    setShowLowStockOnly,
+    showOutOfStockOnly,
+    setShowOutOfStockOnly,
+  } = inventory;
   const [itemModalOpen, setItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<Item | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [showLowStockOnly, setShowLowStockOnly] = useState(false);
-  const [showOutOfStockOnly, setShowOutOfStockOnly] = useState(false);
-  // Default to the provided selectedBranch's location
-  const [branchLocationId, setBranchLocationId] = useState(
-    selectedBranch.locationId,
-  );
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [isMounted, setIsMounted] = useState(false);
-  const [selectedCategory, setSelectedCategory] = useState("All");
-  const [brandFilter, setBrandFilter] = useState("all");
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [isBrandModalOpen, setIsBrandModalOpen] = useState(false);
   const [isTradeInsModalOpen, setIsTradeInsModalOpen] = useState(false);
   const { categories, brands } = useItems();
 
-  // Get available branches from config
-  const branches = getAllBranchShops();
-
   // Set mounted flag to prevent SSR issues
   useEffect(() => {
     setIsMounted(true);
   }, []);
-
-  // Update the branch location ID when selectedBranch changes
-  useEffect(() => {
-    if (selectedBranch?.locationId) {
-      setBranchLocationId(selectedBranch.locationId);
-    }
-  }, [selectedBranch]);
-
-  // Filter items based on stock filters (search is handled by the server now)
-  const filteredItems = useMemo(() => {
-    return items.filter((item) => {
-      const query = searchQuery.trim().toLowerCase();
-      const matchesSearch =
-        !query ||
-        item.name.toLowerCase().includes(query) ||
-        (item.brand || "").toLowerCase().includes(query) ||
-        (item.category || "").toLowerCase().includes(query);
-
-      // Low stock filter
-      const matchesLowStock = showLowStockOnly
-        ? (item.stock ?? 0) > 0 &&
-          (item.stock ?? 0) <= (item.lowStockAlert ?? 5)
-        : true;
-
-      // Out of stock filter
-      const matchesOutOfStock = showOutOfStockOnly
-        ? (item.stock ?? 0) === 0
-        : true;
-
-      const matchesStock =
-        showLowStockOnly || showOutOfStockOnly
-          ? matchesLowStock && matchesOutOfStock
-          : true;
-
-      return matchesSearch && matchesStock;
-    });
-  }, [items, showLowStockOnly, showOutOfStockOnly, searchQuery]);
 
   const handleAddItem = () => {
     setEditingItem(null);
@@ -381,11 +343,6 @@ function MobileView({
   const handleEditItem = (item: Item) => {
     setEditingItem(item);
     setItemModalOpen(true);
-  };
-
-  const handleBranchChange = (locationId: string) => {
-    setBranchLocationId(locationId);
-    onBranchChange(locationId);
   };
 
   // Prevent rendering until component is mounted to avoid hydration issues
@@ -402,7 +359,7 @@ function MobileView({
       <div className="mb-2 flex flex-col gap-4">
         {/* Branch selector dropdown */}
         <div>
-          <Select value={branchLocationId} onValueChange={handleBranchChange}>
+          <Select value={selectedLocationId} onValueChange={onBranchChange}>
             <SelectTrigger className="w-full rounded-full bg-primary/10">
               <div className="flex items-center gap-2">
                 <Store className="h-4 w-4 text-muted-foreground" />
@@ -482,6 +439,10 @@ function MobileView({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          <ExportButton
+            fetchItems={inventory.fetchAllItems}
+            totalCount={inventory.totalCount}
+          />
         </div>
       </div>
 
@@ -511,7 +472,7 @@ function MobileView({
         <div className="flex items-center justify-center h-64">
           <p className="text-muted-foreground">Loading items...</p>
         </div>
-      ) : filteredItems.length === 0 ? (
+      ) : items.length === 0 ? (
         <div className="flex flex-col items-center justify-center h-64">
           <p className="text-muted-foreground">No items found</p>
           {searchQuery && (
@@ -526,15 +487,20 @@ function MobileView({
         </div>
       ) : (
         <div className="space-y-2 pb-20">
-          {filteredItems.map((item) => (
+          {items.map((item) => (
             <MobileItemCard
               key={item.id}
               item={item}
               onEdit={handleEditItem}
               onDelete={handleDeleteItem}
-              onDuplicate={() => {}}
+              onDuplicate={handleDuplicateItem}
             />
           ))}
+          <Pagination
+            currentPage={inventory.page}
+            totalPages={Math.ceil(inventory.totalCount / inventory.limit)}
+            onPageChange={inventory.setPage}
+          />
         </div>
       )}
 
@@ -542,6 +508,7 @@ function MobileView({
         open={itemModalOpen}
         onOpenChange={setItemModalOpen}
         item={editingItem || undefined}
+        onBatchesChanged={() => inventory.refresh(true)}
         onItemUpdated={onItemUpdated}
       />
 
@@ -561,7 +528,7 @@ function MobileView({
                   <SelectValue placeholder="All Categories" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="All">All Categories</SelectItem>
+                  <SelectItem value="all">All Categories</SelectItem>
                   {categories.map((category) => (
                     <SelectItem key={category} value={category}>
                       {category}
@@ -639,9 +606,34 @@ function MobileView({
 
 // Container Component - Managers State and Context
 function BranchInventoryManager() {
-  const [selectedLocationId, setSelectedLocationId] = useState(
-    DEFAULT_BRANCH.locationId,
-  );
+  const [branches, setBranches] = useState<BranchShop[] | null>(null);
+  const [selectedLocationId, setSelectedLocationId] = useState("");
+
+  const loadBranches = useCallback(async () => {
+    setBranches(null);
+    const loaded = await fetchBranchShops();
+    setBranches(loaded);
+    setSelectedLocationId((current) => current || loaded[0]?.locationId || "");
+  }, []);
+
+  useEffect(() => {
+    loadBranches();
+  }, [loadBranches]);
+
+  if (!branches || !selectedLocationId) {
+    return (
+      <div className="flex h-64 flex-col items-center justify-center gap-3">
+        <p className="text-muted-foreground">
+          {branches ? "Branches could not be loaded." : "Loading branches..."}
+        </p>
+        {branches && (
+          <Button variant="outline" onClick={loadBranches}>
+            Try again
+          </Button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <BranchProvider>
@@ -650,6 +642,7 @@ function BranchInventoryManager() {
         skipFetchingItems={true} // Match Main Inventory: Skip context fetching, let useServerInventory handle it
       >
         <BranchInventoryContent
+          branches={branches}
           selectedLocationId={selectedLocationId}
           onLocationIdChange={setSelectedLocationId}
         />
@@ -660,9 +653,11 @@ function BranchInventoryManager() {
 
 // Inner component that runs INSIDE ItemsProvider
 function BranchInventoryContent({
+  branches,
   selectedLocationId,
   onLocationIdChange,
 }: {
+  branches: BranchShop[];
   selectedLocationId: string;
   onLocationIdChange: (id: string) => void;
 }) {
@@ -680,6 +675,10 @@ function BranchInventoryContent({
 
   // Use useServerInventory hook (Same as Main Inventory Page)
   // This handles data fetching, pagination, sorting, and filtering
+  const inventory = useServerInventory({
+    locationId: selectedLocationId,
+    initialLimit: 20,
+  });
   const {
     items: branchItems,
     loading: isLoading,
@@ -724,10 +723,7 @@ function BranchInventoryContent({
     updateLocalItems,
     deleteLocalItems,
     resetFilters,
-  } = useServerInventory({
-    locationId: selectedLocationId,
-    initialLimit: 20,
-  });
+  } = inventory;
   // UI States
   const [showFilters, setShowFilters] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -748,14 +744,18 @@ function BranchInventoryContent({
     );
   }, []);
 
+  // Ticks survive paging, so only add or remove the rows on this page
+  const areAllSelected =
+    branchItems.length > 0 &&
+    branchItems.every((item) => selectedItems.includes(item.id));
+
   const toggleAllSelection = useCallback(() => {
-    if (branchItems.length === 0) return;
-    if (selectedItems.length === branchItems.length) {
-      setSelectedItems([]);
-    } else {
-      setSelectedItems(branchItems.map((i) => i.id));
-    }
-  }, [branchItems, selectedItems]);
+    const pageIds = branchItems.map((item) => item.id);
+    setSelectedItems((prev) => {
+      const others = prev.filter((id) => !pageIds.includes(id));
+      return areAllSelected ? others : [...others, ...pageIds];
+    });
+  }, [branchItems, areAllSelected]);
 
   const { categoryMap, brandMap } = useItems();
 
@@ -862,8 +862,6 @@ function BranchInventoryContent({
       return;
     }
 
-    const previousItems = [...branchItems];
-
     // Optimistic local delete
     deleteLocalItems(selectedItems);
     const selectedCopy = [...selectedItems];
@@ -879,7 +877,7 @@ function BranchInventoryContent({
         });
         refresh(true);
       } else {
-        updateLocalItems(previousItems);
+        refresh(true); // Some may already be deleted
         toast({
           title: "Deletion failed",
           description: "Could not delete items. Please try again.",
@@ -887,7 +885,7 @@ function BranchInventoryContent({
         });
       }
     } catch (err) {
-      updateLocalItems(previousItems);
+      refresh(true); // Some may already be deleted
       console.error(err);
       toast({
         title: "Error",
@@ -895,20 +893,6 @@ function BranchInventoryContent({
         variant: "destructive",
       });
     }
-  };
-
-  // Derived state for the selected branch object
-  const selectedBranch = useMemo(
-    () =>
-      getAllBranchShops().find((b) => b.locationId === selectedLocationId) ||
-      DEFAULT_BRANCH,
-    [selectedLocationId],
-  );
-
-  const handleBranchChange = (locationId: string) => {
-    onLocationIdChange(locationId);
-    // Reset page and filters on branch change (useServerInventory handles this via useEffect on locationId change?
-    // actually useServerInventory useEffect depends on locationId, so it auto-refreshes)
   };
 
   // Handle Item Updates (Add/Edit)
@@ -928,14 +912,16 @@ function BranchInventoryContent({
 
   // Handle Delete
   const handleDeleteItem = async (id: string) => {
-    try {
-      await deleteItem(id);
-      refresh(); // Refresh list after delete
-      toast({ title: "Item deleted successfully" });
-    } catch (error) {
-      console.error("Failed to delete item:", error);
-      toast({ title: "Failed to delete item", variant: "destructive" });
-    }
+    await deleteItem(id); // Reports its own success or failure
+    refresh(true);
+  };
+
+  const handleDuplicateItem = async (id: string) => {
+    await duplicateItem(
+      id,
+      branchItems.find((item) => item.id === id),
+    );
+    refresh(true);
   };
 
   // Actions for Mobile View
@@ -974,11 +960,12 @@ function BranchInventoryContent({
     <div className="w-full h-full">
       {isMobile ? (
         <MobileView
-          items={branchItems}
-          isLoading={isLoading}
-          selectedBranch={selectedBranch}
+          inventory={inventory}
+          branches={branches}
+          selectedLocationId={selectedLocationId}
           handleDeleteItem={handleDeleteItem}
-          onBranchChange={handleBranchChange}
+          handleDuplicateItem={handleDuplicateItem}
+          onBranchChange={onLocationIdChange}
           onItemUpdated={() => handleItemUpdated()}
         />
       ) : (
@@ -987,7 +974,7 @@ function BranchInventoryContent({
             <div className="w-[300px]">
               <Select
                 value={selectedLocationId}
-                onValueChange={handleBranchChange}
+                onValueChange={onLocationIdChange}
               >
                 <SelectTrigger className="w-full rounded-full bg-primary/10">
                   <div className="flex items-center gap-2">
@@ -1001,7 +988,7 @@ function BranchInventoryContent({
                   </div>
                 </SelectTrigger>
                 <SelectContent>
-                  {getAllBranchShops().map((branch) => (
+                  {branches.map((branch) => (
                     <SelectItem
                       key={branch.locationId}
                       value={branch.locationId}
@@ -1073,14 +1060,17 @@ function BranchInventoryContent({
                   <Plus className="h-4 w-4 mr-1" />
                   Add Item
                 </Button>
-                <ExportButton items={branchItems} />
+                <ExportButton
+                  fetchItems={inventory.fetchAllItems}
+                  totalCount={totalCount}
+                  selectedIds={selectedItems}
+                />
               </div>
             </div>
 
             <div className="flex items-center gap-2">
               <div className="text-sm text-muted-foreground">
-                {branchItems.length}{" "}
-                {branchItems.length === 1 ? "item" : "items"} found
+                {totalCount} {totalCount === 1 ? "item" : "items"} found
               </div>
 
               {showLowStockOnly && (
@@ -1266,7 +1256,7 @@ function BranchInventoryContent({
                     <tr className="border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted">
                       <th className="h-12 px-4 text-left align-middle font-medium text-muted-foreground w-12">
                         <Checkbox
-                          checked={selectedItems.length === branchItems.length && branchItems.length > 0}
+                          checked={areAllSelected}
                           onCheckedChange={toggleAllSelection}
                         />
                       </th>
@@ -1298,14 +1288,7 @@ function BranchInventoryContent({
                   </thead>
                   <tbody className="[&_tr:last-child]:border-0">
                     {branchItems.map((item) => {
-                      // Get active batch cost price
-                      const activeBatchCost =
-                        item.batches && item.batches.length > 0
-                          ? (
-                              item.batches.find((b) => b.is_active_batch) ||
-                              item.batches[0]
-                            )?.cost_price || 0
-                          : 0; // Or fall back to item.costPrice if available
+                      const unitCost = getUnitCost(item);
 
                       const batchCount = item.batches?.length || 0;
 
@@ -1366,9 +1349,9 @@ function BranchInventoryContent({
                             </div>
                           </td>
                           <td className="p-4 align-middle">
-                            {activeBatchCost > 0 ? (
+                            {unitCost > 0 ? (
                               <span className="font-medium text-muted-foreground">
-                                OMR {activeBatchCost.toFixed(3)}
+                                OMR {unitCost.toFixed(3)}
                               </span>
                             ) : (
                               <span className="text-muted-foreground text-xs">
@@ -1442,7 +1425,11 @@ function BranchInventoryContent({
                                 >
                                   Edit
                                 </DropdownMenuItem>
-                                <DropdownMenuItem>Duplicate</DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() => handleDuplicateItem(item.id)}
+                                >
+                                  Duplicate
+                                </DropdownMenuItem>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
                                   className="text-destructive"
@@ -1456,10 +1443,28 @@ function BranchInventoryContent({
                         </tr>
                       );
                     })}
+                    {branchItems.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={9}
+                          className="h-32 text-center text-muted-foreground"
+                        >
+                          No items found.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
             </div>
+          )}
+
+          {branchItems.length > 0 && (
+            <Pagination
+              currentPage={page}
+              totalPages={Math.ceil(totalCount / limit)}
+              onPageChange={setPage}
+            />
           )}
         </div>
       )}
@@ -1488,7 +1493,7 @@ function BranchInventoryContent({
                   <DropdownMenuItem
                     key={catName}
                     className="text-slate-300 focus:bg-slate-800 focus:text-white cursor-pointer"
-                    onSelect={() => handleBatchCategoryUpdate(catName)}
+                    onAction={() => handleBatchCategoryUpdate(catName)}
                   >
                     {catName}
                   </DropdownMenuItem>
@@ -1511,7 +1516,7 @@ function BranchInventoryContent({
                   <DropdownMenuItem
                     key={brandName}
                     className="text-slate-300 focus:bg-slate-800 focus:text-white cursor-pointer"
-                    onSelect={() => handleBatchBrandUpdate(brandName)}
+                    onAction={() => handleBatchBrandUpdate(brandName)}
                   >
                     {brandName}
                   </DropdownMenuItem>
@@ -1549,6 +1554,7 @@ function BranchInventoryContent({
         open={isModalOpen}
         onOpenChange={handleItemModalOpenChange}
         item={editingItem || undefined}
+        onBatchesChanged={() => refresh(true)}
         onItemUpdated={handleItemUpdated}
       />
       <CategoryModal

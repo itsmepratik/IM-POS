@@ -1,7 +1,7 @@
 // Types for item-modal component extraction
 // Extracted from item-modal.tsx
 
-import type { Item, Volume, BottleStates, Batch } from "../items-context";
+import type { Item, Volume, BottleStates, Batch } from "../../items-context";
 import type { Type } from "@/lib/services/inventoryService";
 
 // Extended Item interface to include additional properties needed in the modal
@@ -30,6 +30,8 @@ export interface ItemModalProps {
   item?: Item;
   onItemUpdated?: (item: Item) => void;
   onItemSaving?: (optimisticItem: Item, oldItem: Item) => void;
+  /** Batches save immediately, without the item form being submitted. */
+  onBatchesChanged?: () => void;
 }
 
 // Define a type for the tab values

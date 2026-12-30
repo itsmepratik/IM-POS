@@ -1,6 +1,10 @@
 "use server";
 
-import { fetchInventoryItems } from "@/lib/services/inventoryService";
+import {
+  fetchInventoryItems,
+  type InventoryQueryFilters,
+  type Item,
+} from "@/lib/services/inventoryService";
 import { createClient } from "@/supabase/server";
 import { createAdminClient } from "@/supabase/admin";
 
@@ -11,18 +15,7 @@ export async function getInventoryServerAction(
   categoryId: string = "all",
   brandId: string = "all",
   locationId: string = "",
-  filters: {
-    minPrice?: number;
-    maxPrice?: number;
-    stockStatus?: "all" | "in-stock" | "low-stock" | "out-of-stock";
-    showLowStockOnly?: boolean;
-    showOutOfStockOnly?: boolean;
-    showInStock?: boolean;
-    showBatteries?: boolean;
-    batteryState?: "new" | "scrap" | "resellable";
-    sortBy?: "name" | "price";
-    sortOrder?: "asc" | "desc";
-  } = {},
+  filters: InventoryQueryFilters = {},
 ) {
   const supabaseServer = await createClient();
   const {
@@ -49,4 +42,34 @@ export async function getInventoryServerAction(
     filters,
     adminClient,
   );
+}
+
+/** Every item matching the filters, unpaged. Throws rather than exporting nothing. */
+export async function getInventoryForExportAction(
+  locationId: string = "",
+  query: {
+    search?: string;
+    categoryId?: string;
+    brandId?: string;
+    filters?: InventoryQueryFilters;
+  } = {},
+): Promise<Item[]> {
+  const supabaseServer = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseServer.auth.getUser();
+  if (authError || !user) throw new Error("Unauthorized");
+
+  const { data } = await fetchInventoryItems(
+    1,
+    null,
+    query.search,
+    query.categoryId,
+    query.brandId,
+    locationId,
+    query.filters,
+    createAdminClient(),
+  );
+  return data;
 }

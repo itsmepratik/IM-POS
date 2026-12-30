@@ -53,6 +53,7 @@ import {
   getDateValidationInfo,
 } from "@/lib/utils/dateUtils";
 import { type Type } from "@/lib/services/inventoryService";
+import { getCurrentBatch, sortBatchesFifo } from "@/lib/utils/batch-utils";
 import {
   Card,
   CardContent,
@@ -92,6 +93,8 @@ interface ItemModalProps {
   item?: Item;
   onItemUpdated?: (item: Item) => void;
   onItemSaving?: (optimisticItem: Item, oldItem: Item) => void;
+  /** Batches save immediately, without the item form being submitted. */
+  onBatchesChanged?: () => void;
 }
 
 // Define a type for the tab values
@@ -99,7 +102,7 @@ type TabType = "general" | "volumes" | "batches";
 
 // Types are now fetched from database via context
 
-export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSaving }: ItemModalProps) {
+export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSaving, onBatchesChanged }: ItemModalProps) {
   const {
     addItem,
     updateItem,
@@ -150,20 +153,9 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
     types: item?.types || [],
     selectedTypeIds: item?.types?.map((t) => t.id) || (item?.type_id ? [item.type_id] : []),
   });
-  const [newBatch, setNewBatch] = useState<Omit<Batch, "id">>({
-    item_id: "",
-    purchase_date: "",
-    expiration_date: null,
-    supplier_id: null,
-    cost_price: 0,
-    initial_quantity: 0,
-    current_quantity: 0,
-    created_at: null,
-    updated_at: null,
-  });
-  const [editingBatchId, setEditingBatchId] = useState<string | null>(null);
   const [isMounted, setIsMounted] = useState(false);
   const [isEditingBatch, setIsEditingBatch] = useState(false);
+  const [isSavingBatch, setIsSavingBatch] = useState(false);
   const [editingBatch, setEditingBatch] = useState<Batch>({
     id: "",
     item_id: "",
@@ -180,10 +172,6 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
   // Set mounted state to track when component is mounted on client
   useEffect(() => {
     setIsMounted(true);
-    setNewBatch((prev) => ({
-      ...prev,
-      purchaseDate: format(new Date(), "yyyy-MM-dd"),
-    }));
   }, []);
 
   // Use isMounted to prevent client/server mismatches with random ids
@@ -194,11 +182,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
   useEffect(() => {
     if (item) {
       // Make sure batches are sorted by date (FIFO order)
-      const sortedBatches = [...(item.batches || [])].sort(
-        (a, b) =>
-          new Date(a.purchase_date || "").getTime() -
-          new Date(b.purchase_date || "").getTime()
-      );
+      const sortedBatches = sortBatchesFifo(item.batches);
 
       // Log the item data to help debug
 
@@ -308,7 +292,6 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
       setImageUrl(null);
       setActiveTab("general");
       setIsEditingBatch(false);
-      setEditingBatchId(null);
       setImageTab("upload");
 
       // Reset form data to clean state
@@ -344,18 +327,6 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
       } as ExtendedItem);
 
       // Reset batch editing state
-      setNewBatch({
-        item_id: "",
-        purchase_date: "",
-        expiration_date: null,
-        supplier_id: null,
-        cost_price: 0,
-        initial_quantity: 0,
-        current_quantity: 0,
-        created_at: null,
-        updated_at: null,
-      });
-
       setEditingBatch({
         id: "",
         item_id: "",
@@ -399,9 +370,8 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
     if (!formData.batches || formData.batches.length === 0) return;
 
     // 1. Sync Cost Price from Active Batch
-    // Find active batch, or default to the first one (FIFO)
-    const activeBatch = formData.batches.find(b => b.is_active_batch) || formData.batches[0];
-    const activeCost = activeBatch?.cost_price || 0;
+    // The batch the next sale draws from (oldest with stock left)
+    const activeCost = getCurrentBatch(formData.batches)?.cost_price || 0;
 
     // 2. Sync Stock from Batches (Total Current Quantity)
     const totalBatchStock = formData.batches.reduce(
@@ -489,11 +459,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
 
     // Make sure batches are sorted by date (FIFO order)
     if (updatedFormData.batches && updatedFormData.batches.length > 0) {
-      updatedFormData.batches = [...updatedFormData.batches].sort(
-        (a, b) =>
-          new Date(a.purchase_date || "").getTime() - // Use purchase_date from Batch type
-          new Date(b.purchase_date || "").getTime()
-      );
+      updatedFormData.batches = sortBatchesFifo(updatedFormData.batches);
     }
 
     // Validate volumes before saving
@@ -675,226 +641,96 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
     setImageError(true);
   };
 
-  const handleAddBatch = async () => {
-    // Check if we have required fields
-    if (!newBatch.purchaseDate || !newBatch.quantity) {
-      toast({
-        title: "Missing fields",
-        description: "Please fill in all required fields.",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    if (!item) {
-      // Adding batch to a new item (local state only)
-      const newBatchWithId: Batch = {
-        id: uuidv4(), // Temporary ID
-        ...newBatch,
-        purchase_date: (newBatch as any).purchaseDate || newBatch.purchase_date || new Date().toISOString(),
-        item_id: "", // Will be set when item is created
-        current_quantity: newBatch.quantity, // Set current quantity same as initial
-        initial_quantity: newBatch.quantity,
-      };
-
-      // Sort batches by purchase date
-      const updatedBatches = [
-        ...(formData.batches || []),
-        newBatchWithId,
-      ].sort(
-        (a, b) =>
-          new Date(a.purchase_date || "").getTime() -
-          new Date(b.purchase_date || "").getTime()
-      );
-
-      setFormData((prev) => ({
+  // Oil stock counts open bottles too; the batches hold only sealed ones.
+  const applyBatches = (batches: Batch[]) => {
+    const batchStock = batches.reduce(
+      (sum, batch) => sum + (batch.current_quantity || 0),
+      0,
+    );
+    setFormData((prev) => {
+      const open = prev.bottleStates?.open || 0;
+      return {
         ...prev,
-        batches: updatedBatches,
-        stock: updatedBatches.reduce((sum, batch) => sum + (batch.current_quantity || 0), 0),
-      }));
-
-      // Reset form
-      setNewBatch({
-        purchaseDate: format(new Date(), "yyyy-MM-dd"),
-        costPrice: 0,
-        quantity: 0,
-      });
-
-      toast({
-        title: "Batch added",
-        description: "Batch added to list. Save item to persist.",
-      });
-      return;
-    }
-
-    try {
-      // Call the addBatch function and await the result
-      const success = await addBatch(item.id, newBatch);
-
-      if (success) {
-        // Update local formData state to reflect the new batch
-        const newBatchWithId: Batch = {
-          id: uuidv4(), // Generate a temporary ID for UI purposes
-          ...newBatch,
-          item_id: item.id,
-        };
-
-        // Sort batches by purchase date (oldest first) to maintain FIFO order
-        const updatedBatches = [
-          ...(formData.batches || []),
-          newBatchWithId,
-        ].sort(
-          (a, b) =>
-            new Date(a.purchase_date || "").getTime() -
-            new Date(b.purchase_date || "").getTime()
-        );
-
-        setFormData((prev) => ({
-          ...prev,
-          batches: updatedBatches,
-          stock: updatedBatches.reduce((sum, batch) => sum + (batch.current_quantity || 0), 0),
-        }));
-
-        // Reset the form after successful addition
-        setNewBatch({
-          purchaseDate: format(new Date(), "yyyy-MM-dd"),
-          costPrice: 0,
-          quantity: 0,
-        });
-
-        toast({
-          title: "Batch added",
-          description: "The batch has been added successfully.",
-        });
-      }
-    } catch (error) {
-      console.error("Error adding batch:", error);
-      toast({
-        title: "Error adding batch",
-        description:
-          error instanceof Error
-            ? error.message
-            : "Failed to add batch. Please try again.",
-        variant: "destructive",
-      });
-    }
+        batches: sortBatchesFifo(batches),
+        // The cost belongs to the batches, so it goes with the last one
+        costPrice: batches.length > 0 ? prev.costPrice : "",
+        stock: prev.isOil ? batchStock + open : batchStock,
+        bottleStates: prev.isOil
+          ? { open, closed: batchStock }
+          : prev.bottleStates,
+      };
+    });
   };
 
-  const handleUpdateBatch = () => {
-    if (!editingBatchId) return;
+  const handleSaveBatch = async () => {
+    const toQuantity = (value: unknown) =>
+      Math.max(0, Math.floor(Number(value) || 0));
+    const received = toQuantity(editingBatch.initial_quantity);
+    const values = {
+      // YYYY-MM-DD, the only format <input type="date"> displays on next edit
+      purchase_date:
+        formatDateForInput(editingBatch.purchase_date) ??
+        format(new Date(), "yyyy-MM-dd"),
+      cost_price: Math.max(0, Number(editingBatch.cost_price) || 0),
+      initial_quantity: received,
+      current_quantity: Math.min(
+        toQuantity(editingBatch.current_quantity),
+        received,
+      ),
+    };
 
-    // If item exists, update in backend immediately
+    let saved: Batch;
     if (item) {
-      updateBatch(item.id, editingBatchId, newBatch);
+      // Existing item: save now, and only show what was actually stored
+      const itemId = item.product_id || item.id;
+      setIsSavingBatch(true);
+      try {
+        if (editingBatch.id) {
+          if (!(await updateBatch(itemId, editingBatch.id, values))) return;
+          saved = { ...editingBatch, ...values };
+        } else {
+          const created = await addBatch(itemId, {
+            ...values,
+            supplier_id: null,
+            expiration_date: null,
+          });
+          if (!created) return;
+          saved = created;
+        }
+      } finally {
+        setIsSavingBatch(false);
+      }
+      onBatchesChanged?.();
+    } else {
+      // New item: batches are created together with it
+      saved = {
+        ...editingBatch,
+        ...values,
+        id: editingBatch.id || getClientOnlyId(),
+      };
     }
 
-    // Update local formData state to reflect the updated batch
-    const currentBatches = formData.batches || [];
-    const updatedBatches = currentBatches.map((batch) =>
-      batch.id === editingBatchId ? { 
-        ...batch, 
-        ...newBatch,
-        purchase_date: (newBatch as any).purchaseDate || newBatch.purchase_date || batch.purchase_date,
-        current_quantity: newBatch.quantity || batch.current_quantity,
-        initial_quantity: newBatch.quantity || batch.initial_quantity 
-      } : batch
-    );
-
-    // Re-sort batches by purchase date to maintain FIFO order
-    const sortedBatches = updatedBatches.sort(
-      (a, b) =>
-        new Date(a.purchase_date || "").getTime() - new Date(b.purchase_date || "").getTime()
-    );
-
-    setFormData((prev) => ({
-      ...prev,
-      batches: sortedBatches,
-      stock: sortedBatches.reduce((sum, batch) => sum + (batch.current_quantity || 0), 0),
-    }));
-
-    setEditingBatchId(null);
-    setNewBatch({
-      purchaseDate: format(new Date(), "yyyy-MM-dd"),
-      costPrice: 0,
-      quantity: 0,
-    });
+    applyBatches([
+      ...formData.batches.filter((batch) => batch.id !== saved.id),
+      saved,
+    ]);
+    setIsEditingBatch(false);
   };
 
   const handleDeleteBatch = async (batchId: string) => {
-    if (!item) {
-      // Allow deleting local batches for new items
-      const currentBatches = formData.batches || [];
-      const remainingBatches = currentBatches.filter(
-        (batch) => batch.id !== batchId
-      );
-
-      setFormData((prev) => ({
-        ...prev,
-        batches: remainingBatches,
-        stock: remainingBatches.reduce(
-          (sum, batch) => sum + (batch.current_quantity || 0),
-          0
-        ),
-      }));
-      return;
-    }
-
-    // Show confirmation dialog before deletion
-    if (
-      !window.confirm(
-        "Are you sure you want to delete this batch? This action cannot be undone."
-      )
-    ) {
-      return;
-    }
-
-    try {
-      const success = await deleteBatch(item.id, batchId);
-
-      if (success) {
-
-        // Update local formData state to reflect the deleted batch
-        const currentBatches = formData.batches || [];
-        const remainingBatches = currentBatches.filter(
-          (batch) => batch.id !== batchId
-        );
-
-        setFormData((prev) => ({
-          ...prev,
-          batches: remainingBatches,
-          stock: remainingBatches.reduce(
-            (sum, batch) => sum + (batch.current_quantity || 0),
-            0
-          ),
-        }));
-      } else {
-        console.error(`Failed to delete batch ${batchId}`);
-        window.alert(
-          "Failed to delete batch. There might be related records or a server issue."
-        );
+    if (item) {
+      if (
+        !window.confirm(
+          "Are you sure you want to delete this batch? This action cannot be undone."
+        )
+      ) {
+        return;
       }
-    } catch (error) {
-      console.error("Error deleting batch:", error);
-      window.alert("An error occurred while deleting the batch.");
+      // Failures are reported by the context
+      if (!(await deleteBatch(item.product_id || item.id, batchId))) return;
+      onBatchesChanged?.();
     }
-  };
-
-  const handleEditBatch = (batch: Batch) => {
-    setEditingBatchId(batch.id);
-    setNewBatch({
-      purchaseDate: batch.purchase_date || "",
-      costPrice: batch.cost_price || 0,
-      quantity: (batch.current_quantity || 0),
-    });
-  };
-
-  const handleCancelEdit = () => {
-    setEditingBatchId(null);
-    setNewBatch({
-      purchaseDate: format(new Date(), "yyyy-MM-dd"),
-      costPrice: 0,
-      quantity: 0,
-    });
+    applyBatches(formData.batches.filter((batch) => batch.id !== batchId));
   };
 
   // Reset to general tab and update active tab if isOil changes
@@ -913,15 +749,11 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
     return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
   };
 
-  // Get FIFO order indicator
-  const getBatchFifoPosition = (batchIndex: number, totalBatches: number) => {
-    if (totalBatches <= 1) return "";
-    if (batchIndex === 0) return "Next in line";
-    if (batchIndex === totalBatches - 1) return "Last to use";
-    return `Position ${batchIndex + 1} of ${totalBatches}`;
-  };
-
-
+  const currentBatchId = formData.batches.some(
+    (batch) => (batch.current_quantity || 0) > 0,
+  )
+    ? getCurrentBatch(formData.batches)?.id
+    : undefined;
 
   // Use isMounted to prevent hydration mismatch in JSX
   return (
@@ -1343,7 +1175,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                   id="price"
                                   type="number"
                                   min="0"
-                                  step="0.01"
+                                  step="0.001"
                                   value={formData.price}
                                   onChange={(e) =>
                                     setFormData({
@@ -1362,7 +1194,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                     id="costPrice"
                                     type="number"
                                     min="0"
-                                    step="0.01"
+                                    step="0.001"
                                     value={formData.costPrice || ""}
                                     onChange={(e) =>
                                       setFormData({
@@ -1701,7 +1533,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                           id={`price-${index}`}
                                           type="number"
                                           min="0"
-                                          step="0.01"
+                                          step="0.001"
                                           value={
                                             volume.price === 0 &&
                                             volume.price !== "" // Ensure 0 is treated as empty if needed, or better: logic for empty string
@@ -1809,9 +1641,12 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                   // Only use client-side date formatting after component has mounted
                                   setEditingBatch({
                                     id: "",
-                                    purchase_date: isMounted
-                                      ? new Date().toISOString().split("T")[0]
-                                      : "2023-01-01",
+                                    item_id: item?.id || "",
+                                    expiration_date: null,
+                                    supplier_id: null,
+                                    created_at: null,
+                                    updated_at: null,
+                                    purchase_date: format(new Date(), "yyyy-MM-dd"),
                                     cost_price: formData.costPrice !== undefined && formData.costPrice !== "" && formData.costPrice !== null 
                                       ? Number(formData.costPrice) 
                                       : 0,
@@ -1833,7 +1668,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                       key={batch.id}
                                       className={cn(
                                         "flex flex-col sm:flex-row items-start sm:items-center justify-between p-2 sm:p-3 border rounded-lg",
-                                        index === 0 && "border-primary/50 bg-primary/5"
+                                        batch.id === currentBatchId && "border-primary/50 bg-primary/5"
                                       )}
                                     >
                                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 w-full sm:flex-1 mb-2 sm:mb-0">
@@ -1842,7 +1677,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                             <div className="text-sm font-semibold">
                                               Batch #{batch.batch_number || index + 1}
                                             </div>
-                                            {batch.is_active_batch && (
+                                            {batch.id === currentBatchId && (
                                               <Badge variant="default" className="text-xs py-0 px-1.5">
                                                 Active
                                               </Badge>
@@ -1867,8 +1702,8 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                           </div>
                                           <div className="text-sm">
                                             {typeof batch.cost_price === "number"
-                                              ? batch.cost_price.toFixed(2)
-                                              : "0.00"} OMR
+                                              ? batch.cost_price.toFixed(3)
+                                              : "0.000"} OMR
                                           </div>
                                         </div>
                                         <div>
@@ -1942,126 +1777,7 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                   <form
                                   onSubmit={(e) => {
                                     e.preventDefault();
-                                    // Parse values for submission
-                                    const parsedCostPrice = typeof editingBatch.cost_price === 'string' ? Number(editingBatch.cost_price) || 0 : editingBatch.cost_price;
-                                    // Normalize to YYYY-MM-DD so the stored value is always
-                                    // displayable in <input type="date"> on the next edit.
-                                    // The field is required, so fall back to today rather
-                                    // than persisting an undisplayable raw value.
-                                    const normalizedPurchaseDate =
-                                      formatDateForInput(editingBatch.purchase_date) ??
-                                      new Date().toISOString().split("T")[0];
-                                    const parsedQtyRemaining =
-                                      typeof editingBatch.current_quantity === "string"
-                                        ? Number(editingBatch.current_quantity) || 0
-                                        : (editingBatch.current_quantity || 0);
-                                    const parsedQtyReceived =
-                                      typeof editingBatch.initial_quantity === "string"
-                                        ? Number(editingBatch.initial_quantity) || 0
-                                        : (editingBatch.initial_quantity || 0);
-
-                                    const safeQtyReceived = Math.max(0, parsedQtyReceived);
-                                    const safeQtyRemaining = Math.max(
-                                      0,
-                                      Math.min(parsedQtyRemaining, safeQtyReceived),
-                                    );
-
-                                    if (editingBatch.id) {
-                                      // Update batch in context
-                                      updateBatch(
-                                        formData.id,
-                                        editingBatch.id,
-                                        {
-                                          purchase_date:
-                                            normalizedPurchaseDate,
-                                          cost_price: parsedCostPrice,
-                                          initial_quantity: safeQtyReceived,
-                                          current_quantity: safeQtyRemaining,
-                                        }
-                                      );
-
-                                      // Update local formData
-                                      const updatedBatches =
-                                        formData.batches.map((batch) =>
-                                          batch.id === editingBatch.id
-                                            ? {
-                                                ...batch,
-                                                purchase_date:
-                                                  normalizedPurchaseDate,
-                                                cost_price:
-                                                  parsedCostPrice,
-                                                initial_quantity: safeQtyReceived,
-                                                current_quantity: safeQtyRemaining,
-                                              }
-                                            : batch
-                                        );
-
-                                      // Re-sort batches by purchase date to maintain FIFO order
-                                      const sortedBatches = updatedBatches.sort(
-                                        (a, b) =>
-                                          new Date(a.purchase_date || "").getTime() -
-                                          new Date(b.purchase_date || "").getTime()
-                                      );
-
-                                      setFormData((prev) => ({
-                                        ...prev,
-                                        batches: sortedBatches,
-                                        stock: sortedBatches.reduce(
-                                          (sum, batch) => sum + (batch.current_quantity || 0),
-                                          0
-                                        ),
-                                      }));
-                                    } else {
-                                      // Add new batch to context
-                                      addBatch(formData.id, {
-                                        purchase_date: normalizedPurchaseDate,
-                                        cost_price: parsedCostPrice,
-                                        initial_quantity: safeQtyReceived,
-                                        current_quantity: safeQtyRemaining,
-                                        supplier_id: null,
-                                        expiration_date: null,
-                                      });
-
-                                      // Update local formData
-                                      const newBatchWithId: Batch = {
-                                        id: getClientOnlyId(), // Use stable ID generation function
-                                        item_id: formData.id,
-                                        purchase_date:
-                                          normalizedPurchaseDate,
-                                        expiration_date: null,
-                                        supplier_id: null,
-                                        cost_price: parsedCostPrice,
-                                        initial_quantity: safeQtyReceived,
-                                        current_quantity: safeQtyRemaining,
-                                        created_at: new Date().toISOString(),
-                                        updated_at: new Date().toISOString(),
-                                      };
-
-                                      // Sort batches by purchase date (oldest first) for FIFO
-                                      const updatedBatches = [
-                                        ...formData.batches,
-                                        newBatchWithId,
-                                      ].sort(
-                                        (a, b) =>
-                                          new Date(
-                                            a.purchase_date || ""
-                                          ).getTime() -
-                                          new Date(
-                                            b.purchase_date || ""
-                                          ).getTime()
-                                      );
-
-                                      setFormData((prev) => ({
-                                        ...prev,
-                                        batches: updatedBatches,
-                                        stock: updatedBatches.reduce(
-                                          (sum, batch) =>
-                                            sum + (batch.current_quantity || 0),
-                                          0
-                                        ),
-                                      }));
-                                    }
-                                    setIsEditingBatch(false);
+                                    handleSaveBatch();
                                   }}
                                 >
                                   <div className="grid gap-3 py-2">
@@ -2093,15 +1809,15 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                     </div>
                                     <div className="grid grid-cols-1 sm:grid-cols-4 items-start sm:items-center gap-2 sm:gap-4">
                                       <Label
-                                        htmlFor="costPrice"
+                                        htmlFor="batchCostPrice"
                                         className="sm:text-right text-sm"
                                       >
                                         Cost Price
                                       </Label>
                                       <Input
-                                        id="costPrice"
+                                        id="batchCostPrice"
                                         type="number"
-                                        step="0.01"
+                                        step="0.001"
                                         value={editingBatch.cost_price === 0 ? 0 : (editingBatch.cost_price || "")}
                                         onChange={(e) =>
                                           setEditingBatch({
@@ -2131,6 +1847,10 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                             setEditingBatch({
                                               ...editingBatch,
                                               initial_quantity: e.target.value as any,
+                                              // A new batch starts full
+                                              ...(!editingBatch.id && {
+                                                current_quantity: e.target.value as any,
+                                              }),
                                             })
                                           }
                                           required
@@ -2193,8 +1913,9 @@ export function ItemModal({ open, onOpenChange, item, onItemUpdated, onItemSavin
                                      <Button
                                        type="submit"
                                        className="flex-1"
+                                       disabled={isSavingBatch}
                                      >
-                                       Save
+                                       {isSavingBatch ? "Saving..." : "Save"}
                                      </Button>
                                    </DialogFooter>
                                 </form>

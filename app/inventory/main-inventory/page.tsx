@@ -94,6 +94,7 @@ import {
 import { OpenBottleIcon, ClosedBottleIcon } from "@/components/ui/bottle-icons";
 import BrandModal from "../brand-modal";
 import ExportButton from "../export-button";
+import { getAverageBatchCost, getUnitCost } from "@/lib/utils/batch-utils";
 import { StockIndicator } from "../components/stock-indicator";
 import { BatteryStateSwitch } from "../components/battery-state-switch";
 import { TradeInsModal } from "../components/trade-ins-modal";
@@ -140,7 +141,6 @@ const MobileItemCard = ({
 }) => {
   const [showDetails, setShowDetails] = useState(false);
   const [imageError, setImageError] = useState(false);
-  const { calculateAverageCost } = useItems();
 
   const handleImageError = useCallback(() => {
     setImageError(true);
@@ -148,8 +148,8 @@ const MobileItemCard = ({
 
   // Memoize expensive calculations
   const avgCost = useMemo(
-    () => calculateAverageCost(item.id),
-    [item.id, calculateAverageCost],
+    () => getAverageBatchCost(item.batches),
+    [item.batches],
   );
   const batchCount = useMemo(() => item.batches?.length || 0, [item.batches]);
 
@@ -485,14 +485,7 @@ const TableRow = memo(
     onDuplicate: (id: string) => void;
   }) => {
     const [imageError, setImageError] = useState(false);
-    // Get active batch cost price
-    const activeBatchCost = useMemo(() => {
-      if (!item.batches || item.batches.length === 0) return 0;
-      // Find the active batch, or fallback to the first one available
-      const activeBatch =
-        item.batches.find((b) => b.is_active_batch) || item.batches[0];
-      return activeBatch?.cost_price || 0;
-    }, [item.batches]);
+    const unitCost = getUnitCost(item);
     const batchCount = useMemo(() => item.batches?.length || 0, [item.batches]);
 
     // Calculate profit margin
@@ -553,9 +546,9 @@ const TableRow = memo(
           )}
         </td>
         <td className="h-16 px-4 text-left align-middle">
-          {activeBatchCost > 0 ? (
+          {unitCost > 0 ? (
             <span className="font-medium text-muted-foreground">
-              OMR {activeBatchCost.toFixed(3)}
+              OMR {unitCost.toFixed(3)}
             </span>
           ) : (
             <span className="text-muted-foreground">N/A</span>
@@ -680,6 +673,7 @@ function MobileView({
   handleDuplicate,
   refresh,
   updateLocalItem,
+  fetchAllItems,
 }: {
   filteredItems: Item[];
   categories: string[];
@@ -716,8 +710,7 @@ function MobileView({
   handleDuplicate: (id: string) => void;
   refresh: (silent?: boolean) => void;
   updateLocalItem: (item: Item) => void;
-  updateLocalItems?: (items: Item[]) => void;
-  deleteLocalItems?: (ids: string[]) => void;
+  fetchAllItems: (options?: { ignoreFilters?: boolean }) => Promise<Item[]>;
 }) {
   const [isPending, startTransition] = useTransition();
 
@@ -958,7 +951,7 @@ function MobileView({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-          <ExportButton items={filteredItems} />
+          <ExportButton fetchItems={fetchAllItems} totalCount={totalCount} />
         </div>
       </div>
 
@@ -1222,6 +1215,7 @@ function MobileView({
         onItemSaving={(optimisticItem) => {
           updateLocalItem(optimisticItem);
         }}
+        onBatchesChanged={() => refresh(true)}
         onItemUpdated={(item) => {
           updateLocalItem(item);
           refresh(true);
@@ -1293,6 +1287,7 @@ interface DesktopViewProps {
   updateLocalItem: (item: Item) => void;
   updateLocalItems: (items: Item[]) => void;
   deleteLocalItems: (ids: string[]) => void;
+  fetchAllItems: (options?: { ignoreFilters?: boolean }) => Promise<Item[]>;
 }
 
 function DesktopView({
@@ -1339,6 +1334,9 @@ function DesktopView({
   setSortOrder,
   refresh,
   updateLocalItem,
+  updateLocalItems,
+  deleteLocalItems,
+  fetchAllItems,
 }: DesktopViewProps) {
   const [isPending, startTransition] = useTransition();
   const [selectedItems, setSelectedItems] = useState<string[]>([]);
@@ -1371,14 +1369,18 @@ function DesktopView({
     );
   }, []);
 
+  // Ticks survive paging, so only add or remove the rows on this page
+  const areAllSelected =
+    filteredItems.length > 0 &&
+    filteredItems.every((item) => selectedItems.includes(item.id));
+
   const toggleAllSelection = useCallback(() => {
-    if (filteredItems.length === 0) return;
-    if (selectedItems.length === filteredItems.length) {
-      setSelectedItems([]);
-    } else {
-      setSelectedItems(filteredItems.map((i) => i.id));
-    }
-  }, [filteredItems, selectedItems]);
+    const pageIds = filteredItems.map((item) => item.id);
+    setSelectedItems((prev) => {
+      const others = prev.filter((id) => !pageIds.includes(id));
+      return areAllSelected ? others : [...others, ...pageIds];
+    });
+  }, [filteredItems, areAllSelected]);
 
   const { categoryMap, brandMap } = useItems();
 
@@ -1485,8 +1487,6 @@ function DesktopView({
       return;
     }
 
-    const previousItems = [...filteredItems];
-
     // Optimistic local delete
     deleteLocalItems(selectedItems);
     const selectedCopy = [...selectedItems];
@@ -1502,7 +1502,7 @@ function DesktopView({
         });
         refresh(true);
       } else {
-        updateLocalItems(previousItems);
+        refresh(true); // Some may already be deleted
         toast({
           title: "Deletion failed",
           description: "Could not delete items. Please try again.",
@@ -1510,7 +1510,7 @@ function DesktopView({
         });
       }
     } catch (err) {
-      updateLocalItems(previousItems);
+      refresh(true); // Some may already be deleted
       console.error(err);
       toast({
         title: "Error",
@@ -1688,9 +1688,6 @@ function DesktopView({
     [setShowInStock, setShowLowStockOnly, setShowOutOfStockOnly],
   );
 
-  const areAllSelected =
-    selectedItems.length === filteredItems.length && filteredItems.length > 0;
-
   return (
     <div className="space-y-4 pt-3 pb-4">
       <div className="flex items-center gap-2">
@@ -1743,13 +1740,17 @@ function DesktopView({
             <Plus className="h-4 w-4 mr-1" />
             Add Item
           </Button>
-          <ExportButton items={filteredItems} />
+          <ExportButton
+            fetchItems={fetchAllItems}
+            totalCount={totalCount}
+            selectedIds={selectedItems}
+          />
         </div>
       </div>
 
       <div className="flex items-center gap-2">
         <div className="text-sm text-muted-foreground">
-          {filteredItems.length} {filteredItems.length === 1 ? "item" : "items"}{" "}
+          {totalCount} {totalCount === 1 ? "item" : "items"}{" "}
           found
         </div>
         {showLowStockOnly && (
@@ -2072,7 +2073,7 @@ function DesktopView({
               {isLoading ? (
                 <tr>
                   <td
-                    colSpan={8}
+                    colSpan={9}
                     className="h-32 text-center text-muted-foreground"
                   >
                     <div className="flex flex-col items-center justify-center gap-3">
@@ -2098,7 +2099,7 @@ function DesktopView({
                   {filteredItems.length === 0 && (
                     <tr>
                       <td
-                        colSpan={8}
+                        colSpan={9}
                         className="h-32 text-center text-muted-foreground"
                       >
                         <div className="flex flex-col items-center justify-center gap-2">
@@ -2136,6 +2137,7 @@ function DesktopView({
         onItemSaving={(optimisticItem) => {
           updateLocalItem(optimisticItem);
         }}
+        onBatchesChanged={() => refresh(true)}
         onItemUpdated={(item) => {
           updateLocalItem(item);
           refresh(true);
@@ -2183,7 +2185,7 @@ function DesktopView({
                   <DropdownMenuItem
                     key={catName}
                     className="text-slate-300 focus:bg-slate-800 focus:text-white cursor-pointer"
-                    onSelect={() => handleBatchCategoryUpdate(catName)}
+                    onAction={() => handleBatchCategoryUpdate(catName)}
                   >
                     {catName}
                   </DropdownMenuItem>
@@ -2206,7 +2208,7 @@ function DesktopView({
                   <DropdownMenuItem
                     key={brandName}
                     className="text-slate-300 focus:bg-slate-800 focus:text-white cursor-pointer"
-                    onSelect={() => handleBatchBrandUpdate(brandName)}
+                    onAction={() => handleBatchBrandUpdate(brandName)}
                   >
                     {brandName}
                   </DropdownMenuItem>
@@ -2295,13 +2297,17 @@ function ItemsPageContent() {
       serverInventory.refresh();
     },
     handleDuplicate: async (id: string) => {
-      await duplicateItem(id);
+      await duplicateItem(
+        id,
+        serverInventory.items.find((item) => item.id === id),
+      );
       serverInventory.refresh();
     },
     refresh: serverInventory.refresh,
     updateLocalItem: serverInventory.updateLocalItem,
     updateLocalItems: serverInventory.updateLocalItems,
     deleteLocalItems: serverInventory.deleteLocalItems,
+    fetchAllItems: serverInventory.fetchAllItems,
     sortBy: serverInventory.sortBy,
     setSortBy: serverInventory.setSortBy,
     sortOrder: serverInventory.sortOrder,
